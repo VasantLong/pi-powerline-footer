@@ -57,6 +57,29 @@ function createSegmentContext(overrides: Partial<SegmentContext> = {}): SegmentC
   };
 }
 
+test("session segment shows the current display name when available", () => {
+  const rendered = renderSegment("session", createSegmentContext({
+    sessionId: "12345678-abcdef",
+    sessionName: "My working session",
+  }));
+
+  assert.equal(stripAnsi(rendered.content).endsWith("My working session"), true);
+  assert.equal(rendered.content.includes("12345678"), false);
+  assert.equal(rendered.visible, true);
+});
+
+test("session segment falls back to the short ID or new when unnamed", () => {
+  const unnamed = renderSegment("session", createSegmentContext({ sessionId: "12345678-abcdef" }));
+  const emptyName = renderSegment("session", createSegmentContext({ sessionId: "12345678-abcdef", sessionName: "" }));
+  const newSession = renderSegment("session", createSegmentContext());
+
+  assert.equal(stripAnsi(unnamed.content).endsWith("12345678"), true);
+  assert.equal(emptyName.content, unnamed.content);
+  assert.equal(stripAnsi(newSession.content).endsWith("new"), true);
+  assert.equal(unnamed.visible, true);
+  assert.equal(newSession.visible, true);
+});
+
 test("model segment can show provider-qualified ids", () => {
   const normal = renderSegment("model", createSegmentContext());
   const qualified = renderSegment("model", createSegmentContext({
@@ -67,10 +90,15 @@ test("model segment can show provider-qualified ids", () => {
     model: { id: "openai/gpt-4.1", name: "GPT 4.1", provider: "openai" },
     options: { model: { display: "qualified" } },
   }));
+  const nestedId = renderSegment("model", createSegmentContext({
+    model: { id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash", provider: "commandcode" },
+    options: { model: { display: "qualified" } },
+  }));
 
   assert.equal(stripAnsi(normal.content), "Sonnet 4");
   assert.equal(stripAnsi(qualified.content), "anthropic/claude-sonnet-4");
   assert.equal(stripAnsi(alreadyQualified.content), "openai/gpt-4.1");
+  assert.equal(stripAnsi(nestedId.content), "commandcode/deepseek/deepseek-v4-flash");
 });
 
 test("self-colored custom items preserve ANSI resets and skip configured color", () => {
@@ -94,6 +122,30 @@ test("self-colored custom items preserve ANSI resets and skip configured color",
 
   assert.equal(rendered.content, status);
   assert.equal(rendered.visible, true);
+});
+
+test("extension statuses use one padded dot separator", () => {
+  const rendered = renderSegment("extension_statuses", createSegmentContext({
+    extensionStatuses: new Map([["first", "ready"], ["second", "waiting"]]),
+  }));
+
+  assert.equal(stripAnsi(rendered.content), "ready · waiting");
+  assert.equal(rendered.visible, true);
+});
+
+test("extension statuses isolate colors from separators and subsequent statuses", () => {
+  for (const ending of ["\x1b[0m", "\x1b[39m", ""]) {
+    const rendered = renderSegment("extension_statuses", createSegmentContext({
+      extensionStatuses: new Map([
+        ["mcp", `\x1b[36mMCP${ending}`],
+        ["tempo", "Time"],
+        ["sync", "\x1b[32mSync\x1b[0m"],
+      ]),
+    }));
+    assert.equal(rendered.content,
+      "\x1b[0m\x1b[36mMCP\x1b[0m · \x1b[0mTime\x1b[0m · \x1b[0m\x1b[32mSync\x1b[0m");
+    assert.equal(stripAnsi(rendered.content), "MCP · Time · Sync");
+  }
 });
 
 test("cost segment supports subscription display modes and converted currencies", () => {
@@ -156,10 +208,10 @@ test("Nerd Font context icon uses stable database glyph", () => {
 });
 
 test("startup welcome predicate respects powerline.welcome false", () => {
-  assert.equal(shouldShowStartupWelcome("startup", true), true);
-  assert.equal(shouldShowStartupWelcome("startup", false), false);
-  assert.equal(shouldShowStartupWelcome("resume", true), false);
-  assert.match(source, /setupCustomEditor\(ctx\);\r?\n\s+if \(shouldShowStartupWelcome\(event\.reason, config\.welcome\)\)/);
+  assert.equal(shouldShowStartupWelcome("startup", true, "tui"), true);
+  assert.equal(shouldShowStartupWelcome("startup", false, "tui"), false);
+  assert.equal(shouldShowStartupWelcome("resume", true, "tui"), false);
+  assert.match(source, /setupCustomEditor\(ctx\);\r?\n\s+if \(shouldShowStartupWelcome\(event\.reason, config\.welcome, ctx\.mode\)\)/);
 });
 
 test("stale ctx guard handles old and new Pi messages on agent_end", () => {

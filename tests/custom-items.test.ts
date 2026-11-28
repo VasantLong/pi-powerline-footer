@@ -153,6 +153,18 @@ test("configured separators resolve independently of presets", () => {
   assert.equal(configuredSeparator, "›");
 });
 
+for (const [style, glyph] of [["pipe", "|"], ["slash", "/"]] as const) {
+  test(`${style} separator leaves padding to the footer renderer`, () => {
+    const separator = getSeparator(style);
+    assert.equal(separator.left, glyph);
+    assert.equal(separator.right, glyph);
+    // The renderer adds one space on each side; layout budgets the same two columns.
+    const rendered = ["model", "directory"].join(` ${separator.left} `);
+    assert.equal(rendered, `model ${glyph} directory`);
+    assert.equal(separator.left.length + 2, 3);
+  });
+}
+
 test("parsePowerlineConfig validates primary powerline placement", () => {
   const below = parsePowerlineConfig(
     { preset: "compact", placement: "below" },
@@ -167,6 +179,53 @@ test("parsePowerlineConfig validates primary powerline placement", () => {
   assert.equal(below.invalidPlacement, null);
   assert.equal(invalid.placement, "above");
   assert.equal(invalid.invalidPlacement, "sideways");
+});
+
+test("parsePowerlineConfig validates outer padding without coercion", () => {
+  for (const padding of [0, 1, 2, 8]) {
+    assert.equal(parsePowerlineConfig({ padding }, ["default"]).padding, padding);
+  }
+  for (const padding of [undefined, null, -1, 9, 1.5, NaN, Infinity, -Infinity, "0", true, [], {}]) {
+    assert.equal(parsePowerlineConfig({ padding }, ["default"]).padding, 1);
+  }
+  for (const value of [undefined, null, {}, "compact"]) {
+    assert.equal(parsePowerlineConfig(value, ["default", "compact"]).padding, 1);
+  }
+});
+
+test("parsePowerlineConfig validates git status refresh TTL without coercion", () => {
+  for (const ttl of [0, 1, 10_000]) {
+    assert.equal(parsePowerlineConfig({ git: { statusTtlMs: ttl } }, ["default"]).segmentOptions.git?.statusTtlMs, ttl);
+  }
+  for (const invalid of [undefined, null, -1, NaN, Infinity, -Infinity, "1000", true, [], {}]) {
+    assert.deepEqual(parsePowerlineConfig({ git: { statusTtlMs: invalid } }, ["default"]).segmentOptions, { git: {} });
+  }
+});
+
+test("parsePowerlineConfig validates secondary overflow mode", () => {
+  const unset = parsePowerlineConfig({}, ["default"]);
+  const wrap = parsePowerlineConfig({ secondaryOverflow: " Wrap " }, ["default"]);
+  const invalid = parsePowerlineConfig({ secondaryOverflow: "scroll" }, ["default"]);
+
+  assert.equal(unset.secondaryOverflow, "drop");
+  assert.equal(unset.invalidSecondaryOverflow, null);
+  assert.equal(wrap.secondaryOverflow, "wrap");
+  assert.equal(wrap.invalidSecondaryOverflow, null);
+  assert.equal(invalid.secondaryOverflow, "drop");
+  assert.equal(invalid.invalidSecondaryOverflow, "scroll");
+});
+
+test("parsePowerlineConfig validates working indicator placement", () => {
+  const unset = parsePowerlineConfig({}, ["default"]);
+  const above = parsePowerlineConfig({ workingIndicatorPlacement: " Above-Powerline " }, ["default"]);
+  const invalid = parsePowerlineConfig({ workingIndicatorPlacement: "below" }, ["default"]);
+
+  assert.equal(unset.workingIndicatorPlacement, "editor-border");
+  assert.equal(unset.invalidWorkingIndicatorPlacement, null);
+  assert.equal(above.workingIndicatorPlacement, "above-powerline");
+  assert.equal(above.invalidWorkingIndicatorPlacement, null);
+  assert.equal(invalid.workingIndicatorPlacement, "editor-border");
+  assert.equal(invalid.invalidWorkingIndicatorPlacement, "below");
 });
 
 test("parsePowerlineConfig supports queue compact prompt mode", () => {
@@ -362,6 +421,20 @@ test("collectHiddenExtensionStatusKeys includes default custom status keys", () 
 
   assert.equal(hidden.has("ci-status"), true);
   assert.equal(hidden.has("review"), false);
+});
+
+test("hiddenExtensionStatusKeys hides keys without declaring custom items", () => {
+  const config = parsePowerlineConfig({ hiddenExtensionStatusKeys: [" mcp ", "lsp", "mcp", 42, ""] }, ["default"]);
+  assert.deepEqual(config.hiddenExtensionStatusKeys, ["mcp", "lsp"]);
+
+  const hidden = collectHiddenExtensionStatusKeys([], config.hiddenExtensionStatusKeys);
+  assert.equal(hidden.has("mcp"), true);
+  assert.equal(hidden.has("lsp"), true);
+  assert.deepEqual(getNotificationExtensionStatuses(new Map([["mcp", "[mcp] 3 servers"]]), hidden), []);
+});
+
+test("hiddenExtensionStatusKeys defaults to empty for invalid values", () => {
+  assert.deepEqual(parsePowerlineConfig({ hiddenExtensionStatusKeys: "mcp" }, ["default"]).hiddenExtensionStatusKeys, []);
 });
 
 test("normalizeCompactExtensionStatus strips baked-in trailing separators", () => {

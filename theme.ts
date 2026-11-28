@@ -30,9 +30,15 @@ const DEFAULT_COLORS: Required<ColorScheme> = {
   thinkingMinimal: "thinkingMinimal",
   thinkingLow: "thinkingLow",
   thinkingMedium: "thinkingMedium",
+  thinkingHigh: "rainbow",
+  thinkingXhigh: "rainbow",
+  thinkingMax: "rainbow",
   context: "dim",
   contextWarn: "warning",
   contextError: "error",
+  cacheHit: "success",
+  cacheHitWarn: "warning",
+  cacheHitError: "error",
   cost: "text",
   tokens: "muted",
   queue: "accent",
@@ -184,6 +190,10 @@ export function applyColor(
   color: ColorValue,
   text: string
 ): string {
+  if (color === "rainbow") {
+    return rainbow(text);
+  }
+
   if (isHexColor(color)) {
     return `${hexToAnsi(color)}${text}\x1b[0m`;
   }

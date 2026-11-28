@@ -30,7 +30,7 @@ import { getSeparator } from "./separators.ts";
 import { renderSegment } from "./segments.ts";
 import { resolveThinkingLevelSelection } from "./thinking-level.ts";
 import { getGitStatus, invalidateGitStatus, invalidateGitBranch, subscribeGitUpdates } from "./git-status.ts";
-import { SessionBranchCache, SessionTokenStatsCache } from "./token-stats.ts";
+import { SessionUsageCache } from "./token-stats.ts";
 import { ansi, getFgAnsiCode } from "./colors.ts";
 import { WelcomeComponent, WelcomeHeader, discoverLoadedCounts, getRecentSessions } from "./welcome.ts";
 import { createRenderScheduler } from "./render-scheduler.ts";
@@ -44,6 +44,7 @@ import { registerCdCommand } from "./cd-command.ts";
 import {
   isSupportedSuperShortcut,
   matchesConfiguredShortcut,
+  matchesCtrlSStashInput,
   matchesStashShortcutInput,
   shortcutConflictKey,
   shortcutUsesSuper,
@@ -68,6 +69,7 @@ import {
   setVibeWorkingMessageColor,
 } from "./working-vibes.ts";
 import { PowerlineQueueStore, currentQueueContext, formatQueueDeliveryText, parseCompactQueuedPrompt } from "./queue/store.ts";
+import { canWaitAsFollowUp } from "./auto-follow-up.ts";
 import type { PowerlineQueueItem, QueueContext, QueueIntent, QueueSummary, QueueTarget } from "./queue/types.ts";
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -85,11 +87,19 @@ let config: PowerlineConfig = {
   segmentOptions: {},
   placement: "above",
   invalidPlacement: null,
+  padding: 1,
+  secondaryOverflow: "drop",
+  invalidSecondaryOverflow: null,
+  workingIndicatorPlacement: "editor-border",
+  invalidWorkingIndicatorPlacement: null,
   welcome: true,
   stashSharpSShortcut: false,
   embeddedBorder: false,
   queue: { compactPromptMode: "queue" },
+  sendDelayMs: 0,
+  autoFollowUp: false,
   workingVibes: {},
+  hiddenExtensionStatusKeys: [],
 };
 
 const CUSTOM_COMPACTION_STATUS_KEY = "compact-policy";
@@ -1033,6 +1043,8 @@ export function renderFastPowerlineEditor(
   if (width < 10 || options.completionsEnabled) return null;
   if (Reflect.get(editor as object, "isInPaste") === true || Reflect.get(editor as object, "jumpMode") != null) return null;
   if (Reflect.get(editor as object, "autocompleteState") != null) return null;
+  // This path lays down its own top border, so an embedded status would be lost.
+  if (Reflect.get(editor as object, "workingStatusIndicator") != null) return null;
 
   const isShowingAutocomplete = Reflect.get(editor as object, "isShowingAutocomplete");
   if (typeof isShowingAutocomplete === "function" && isShowingAutocomplete.call(editor)) return null;
@@ -1100,20 +1112,24 @@ function buildContentFromParts(
   const separatorDef = getSeparator(separatorStyle);
   const sepAnsi = getFgAnsiCode("sep");
   const sep = separatorDef.left;
-  return " " + parts.join(` ${sepAnsi}${sep}${ansi.reset} `) + ansi.reset + " ";
+  const padding = " ".repeat(config.padding);
+  return padding + parts.join(` ${sepAnsi}${sep}${ansi.reset} `) + ansi.reset + padding;
 }
+
+type ResponsiveLayout = { topContent: string; secondaryLines: string[] };
 
 /**
  * Responsive segment layout - fits segments into top bar, overflows to secondary row.
  * When terminal is wide enough, secondary segments move up to top bar.
  * When narrow, top bar segments overflow down to secondary row.
+ * With `secondaryOverflow: "wrap"`, secondary overflow continues on additional rows.
  */
 function computeResponsiveLayout(
   ctx: SegmentContext,
   presetDef: ReturnType<typeof getPreset>,
   allSegmentIds: StatusLineSegmentId[],
   availableWidth: number
-): { topContent: string; secondaryContent: string } {
+): ResponsiveLayout {
   const separatorStyle = config.separator ?? presetDef.separator;
   const separatorDef = getSeparator(separatorStyle);
   const sepWidth = visibleWidth(separatorDef.left) + 2; // separator + spaces around it
@@ -1128,12 +1144,12 @@ function computeResponsiveLayout(
   }
 
   if (renderedSegments.length === 0) {
-    return { topContent: "", secondaryContent: "" };
+    return { topContent: "", secondaryLines: [] };
   }
 
   // Calculate how many segments fit in top bar
-  // Account for: leading space (1) + trailing space (1) = 2 chars overhead
-  const baseOverhead = 2;
+  // Reserve the configured outer padding on both edges of every row.
+  const baseOverhead = 2 * config.padding;
   let currentWidth = baseOverhead;
   let topSegments: string[] = [];
   let overflowSegments: { content: string; width: number }[] = [];
@@ -1151,24 +1167,33 @@ function computeResponsiveLayout(
     }
   }
 
-  // Fit overflow segments into secondary row (same width constraint)
-  // Stop at first non-fitting segment to preserve ordering
+  // Fit overflow segments into secondary rows (same width constraint).
+  // Drop mode stops at the first non-fitting segment to preserve ordering.
+  // Wrap mode starts a new row instead, skipping segments too wide for any row.
+  const wrap = config.secondaryOverflow === "wrap";
+  const secondaryRows: string[][] = [[]];
   let secondaryWidth = baseOverhead;
-  let secondarySegments: string[] = [];
 
   for (const seg of overflowSegments) {
-    const neededWidth = seg.width + (secondarySegments.length > 0 ? sepWidth : 0);
-    if (secondaryWidth + neededWidth <= availableWidth) {
-      secondarySegments.push(seg.content);
-      secondaryWidth += neededWidth;
-    } else {
-      break;
+    let row = secondaryRows[secondaryRows.length - 1]!;
+    let neededWidth = seg.width + (row.length > 0 ? sepWidth : 0);
+    if (secondaryWidth + neededWidth > availableWidth) {
+      if (!wrap) break;
+      if (baseOverhead + seg.width > availableWidth) continue;
+      row = [];
+      secondaryRows.push(row);
+      secondaryWidth = baseOverhead;
+      neededWidth = seg.width;
     }
+    row.push(seg.content);
+    secondaryWidth += neededWidth;
   }
 
   return {
     topContent: buildContentFromParts(topSegments, separatorStyle),
-    secondaryContent: buildContentFromParts(secondarySegments, separatorStyle),
+    secondaryLines: secondaryRows
+      .filter((row) => row.length > 0)
+      .map((row) => buildContentFromParts(row, separatorStyle)),
   };
 }
 
@@ -1193,6 +1218,18 @@ function warnInvalidSegmentSettings(ctx: any): void {
 
   if (config.invalidPlacement !== null) {
     const message = `Ignoring invalid powerline placement: ${JSON.stringify(config.invalidPlacement)}`;
+    console.warn(`[powerline-footer] ${message}`);
+    if (ctx.hasUI) ctx.ui.notify(message, "warning");
+  }
+
+  if (config.invalidSecondaryOverflow !== null) {
+    const message = `Ignoring invalid powerline secondaryOverflow: ${JSON.stringify(config.invalidSecondaryOverflow)}`;
+    console.warn(`[powerline-footer] ${message}`);
+    if (ctx.hasUI) ctx.ui.notify(message, "warning");
+  }
+
+  if (config.invalidWorkingIndicatorPlacement !== null) {
+    const message = `Ignoring invalid powerline workingIndicatorPlacement: ${JSON.stringify(config.invalidWorkingIndicatorPlacement)}`;
     console.warn(`[powerline-footer] ${message}`);
     if (ctx.hasUI) ctx.ui.notify(message, "warning");
   }
@@ -1249,13 +1286,20 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   } | null = null;
   let powerlineCompacting = false;
   let compactionGeneration = 0;
+  let pendingSend: {
+    text: string;
+    submit: (text: string) => unknown;
+    deadline: number;
+    timer: ReturnType<typeof setTimeout>;
+    ticker: ReturnType<typeof setInterval>;
+  } | null = null;
   let postCompactionDelivery: { generation: number; context: QueueContext } | null = null;
   let queueDeliveryTimer: ReturnType<typeof setTimeout> | null = null;
   const pendingQueueDeliveries = new Map<string, { text: string; timer: ReturnType<typeof setTimeout> }>();
 
   // Cache for the top and secondary powerline widgets.
   let lastLayoutWidth = 0;
-  let lastLayoutResult: { topContent: string; secondaryContent: string } | null = null;
+  let lastLayoutResult: ResponsiveLayout | null = null;
   let lastLayoutTimestamp = 0;
   let layoutDirty = true;
   let forceNextLayoutRecompute = false;
@@ -1264,8 +1308,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   // Cache for token counting: avoid re-scanning the full session event list
   // on every render (250ms-1s cadence). Revalidates the trailing event's
   // stats signature so in-place streaming updates are not served stale.
-  const sessionBranchCache = new SessionBranchCache();
-  const tokenStatsCache = new SessionTokenStatsCache();
+  const tokenStatsCache = new SessionUsageCache();
   const coreContextUsageCache = new CoreContextUsageCache();
 
   const getShellPath = () => process.env.SHELL || "/bin/sh";
@@ -1283,7 +1326,6 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   const resetLayoutCache = () => {
     lastLayoutResult = null;
     layoutDirty = true;
-    sessionBranchCache.reset();
     tokenStatsCache.reset();
     coreContextUsageCache.reset();
   };
@@ -1542,6 +1584,57 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     return item;
   }
 
+  function takePendingSend(): NonNullable<typeof pendingSend> | null {
+    const pending = pendingSend;
+    if (!pending) return null;
+    pendingSend = null;
+    clearTimeout(pending.timer);
+    clearInterval(pending.ticker);
+    tuiRef?.requestRender();
+    return pending;
+  }
+
+  function sendPendingNow(): void {
+    const pending = takePendingSend();
+    if (!pending) return;
+    // Mirror the editor's compaction capture: in queue mode a delayed prompt never lands in Pi's native compaction queue.
+    if (powerlineCompacting && config.queue.compactPromptMode === "queue" && currentCtx) {
+      currentEditor?.addToHistory?.(pending.text);
+      capturePostCompactPrompt(currentCtx, pending.text);
+      return;
+    }
+    void pending.submit(pending.text);
+  }
+
+  function restorePendingSend(): void {
+    const pending = takePendingSend();
+    if (!pending) return;
+    // setText drops paste markers, so a draft typed during the countdown is kept in expanded form.
+    const draft = currentEditor.getExpandedText();
+    currentEditor.setText(draft.trim() ? `${pending.text}\n\n${draft}` : pending.text);
+  }
+
+  function submitWithDelay(text: string, submit: (text: string) => unknown): void {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      sendPendingNow();
+      return;
+    }
+    if (config.sendDelayMs <= 0 || trimmed.startsWith("/") || trimmed.startsWith("!")) {
+      void submit(text);
+      return;
+    }
+    sendPendingNow();
+    pendingSend = {
+      text: trimmed,
+      submit,
+      deadline: Date.now() + config.sendDelayMs,
+      timer: setTimeout(sendPendingNow, config.sendDelayMs),
+      ticker: setInterval(() => tuiRef?.requestRender(), 1000),
+    };
+    tuiRef?.requestRender();
+  }
+
   function deliveryModeForItem(ctx: any, item: PowerlineQueueItem): "steer" | "followUp" | undefined {
     const idle = typeof ctx.isIdle === "function" ? ctx.isIdle() : true;
     if (idle) return undefined;
@@ -1770,7 +1863,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
   // Track session start
   pi.on("session_start", async (event, ctx) => {
-    dismissWelcome(currentCtx ?? ctx);
+    dismissWelcome(ctx);
     shellSession?.dispose();
     shellSession = null;
     sessionGeneration++;
@@ -1819,7 +1912,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
     if (enabled && ctx.hasUI) {
       setupCustomEditor(ctx);
-      if (shouldShowStartupWelcome(event.reason, config.welcome)) {
+      if (shouldShowStartupWelcome(event.reason, config.welcome, ctx.mode)) {
         if (settings.quietStartup === true) {
           setupWelcomeHeader(ctx);
         } else {
@@ -1833,14 +1926,23 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
-    if (event.reason === "reload") {
-      transferActiveStashReload(ctx, stashedEditorText);
-    } else {
-      clearActiveStashReload(ctx);
+    try {
+      if (event.reason === "reload") {
+        transferActiveStashReload(ctx, stashedEditorText);
+      } else {
+        clearActiveStashReload(ctx);
+      }
+    } catch (error) {
+      if (!isStaleExtensionContextError(error)) throw error;
     }
     stashedEditorText = null;
     sessionGeneration++;
-    dismissWelcome(ctx);
+    try {
+      dismissWelcome(ctx);
+    } catch (error) {
+      if (!isStaleExtensionContextError(error)) throw error;
+    }
+    restorePendingSend();
     statusRenderScheduler.cancel();
     restoreFooterStatusRepaintHook?.();
     restoreFooterStatusRepaintHook = null;
@@ -1877,15 +1979,15 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       invalidateGitStatus();
       requestStatusRender();
     }
-    // Check for bash commands that might change git branch
+    // Any bash command can change the working tree; only some change the branch.
     if (event.toolName === "bash" && event.input?.command) {
       const cmd = String(event.input.command);
+      // The command has completed, so start refreshing immediately.
+      invalidateGitStatus();
       if (mightChangeGitBranch(cmd)) {
-        // The command has completed, so start refreshing immediately.
-        invalidateGitStatus();
         invalidateGitBranch();
-        requestStatusRender();
       }
+      requestStatusRender();
     }
   });
 
@@ -1917,19 +2019,87 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   });
 
   pi.on("session_tree", async (_event, ctx) => {
+    tokenStatsCache.reset();
     currentCtx = ctx;
     currentThinkingLevel = null;
     liveAssistantUsage = null;
     requestImmediateStatusRender({ deferDuringTyping: false });
   });
 
-  // Generate themed working message before agent starts (has access to user's prompt)
+  pi.on("session_info_changed", async (_event, ctx) => {
+    currentCtx = ctx;
+    requestImmediateStatusRender({ deferDuringTyping: false });
+  });
+
+  // Custom-message turns have no user prompt and must preserve the current task.
   pi.on("before_agent_start", async (event, ctx) => {
+    if ("messageType" in event && event.messageType === "custom") return;
     finishPendingQueueDelivery(event.prompt, ctx);
     lastUserPrompt = event.prompt;
     if (ctx.hasUI) {
       onVibeBeforeAgentStart(event.prompt, ctx.ui.setWorkingMessage);
     }
+  });
+
+  // Serializes Jev routing so a quick second message cannot be queued before the first.
+  let autoFollowUpChain: Promise<unknown> = Promise.resolve();
+  // Messages still waiting on Jev have not reached Pi's queue, so Esc cannot restore them; this list does it in submission order.
+  const routingInputs: { text: string; signal: AbortSignal; restored: boolean }[] = [];
+
+  function restoreRoutingInputs(ctx: any, signal: AbortSignal): void {
+    const inputs = routingInputs.filter((input) => input.signal === signal && !input.restored);
+    if (inputs.length === 0) return;
+    for (const input of inputs) input.restored = true;
+    ctx.ui.setEditorText([...inputs.map((input) => input.text), ctx.ui.getEditorText()].filter((text) => text.trim()).join("\n\n"));
+  }
+
+  // Plain Enter while the agent works arrives as steering; move it to the follow-up queue when Jev is confident it can wait.
+  pi.on("input", async (event, ctx) => {
+    if (!config.autoFollowUp || event.source !== "interactive" || event.streamingBehavior !== "steer") return;
+    if (event.text.trimStart().startsWith("/")) return;
+    const apiKey = process.env.TYPESAFE_API_KEY?.trim();
+    if (!apiKey) {
+      ctx.ui.notify("Auto follow-up needs TYPESAFE_API_KEY; sent as steering", "warning");
+      return;
+    }
+
+    const state = { currentTask: lastUserPrompt, agentLatestText: getRecentAgentContext(ctx) ?? "", newMessage: event.text };
+    const generation = sessionGeneration;
+    // Only the run this message was typed into counts: the agent can also go idle by finishing normally, and that must still send.
+    const runSignal: AbortSignal | undefined = ctx.hasUI ? ctx.signal : undefined;
+    const routing = runSignal ? { text: event.text, signal: runSignal, restored: false } : undefined;
+    const onAbort = () => {
+      if (generation === sessionGeneration && routing) restoreRoutingInputs(ctx, routing.signal);
+    };
+    if (routing) {
+      routingInputs.push(routing);
+      routing.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const decision = autoFollowUpChain.then(() => canWaitAsFollowUp(state, apiKey));
+    autoFollowUpChain = decision.catch(() => {});
+    let followUp = false;
+    let failure: string | undefined;
+    try {
+      followUp = await decision;
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    } finally {
+      if (routing) {
+        routing.signal.removeEventListener("abort", onAbort);
+        routingInputs.splice(routingInputs.indexOf(routing), 1);
+      }
+    }
+    // A session switch during the Jev call must not route this message into the new session.
+    if (generation !== sessionGeneration) return;
+    if (routing?.restored) return { action: "handled" };
+    if (failure !== undefined) {
+      ctx.ui.notify(`Auto follow-up unavailable (${failure}); sent as steering`, "warning");
+      return;
+    }
+    if (!followUp) return;
+
+    pi.sendUserMessage(event.images?.length ? [{ type: "text", text: event.text }, ...event.images] : event.text, { deliverAs: "followUp" });
+    return { action: "handled" };
   });
 
   // Track streaming state (footer only shows status during streaming)
@@ -2478,6 +2648,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           restoreFooterStatusRepaintHook = null;
           stashShortcutInputUnsubscribe?.();
           stashShortcutInputUnsubscribe = null;
+          restorePendingSend();
           // Clear all custom UI components
           ctx.ui.setEditorComponent(undefined);
           ctx.ui.setFooter(undefined);
@@ -2486,6 +2657,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           ctx.ui.setWidget("powerline-secondary", undefined);
           ctx.ui.setWidget("powerline-bash-transcript", undefined);
           ctx.ui.setWidget("powerline-status", undefined);
+          ctx.ui.setWidget("powerline-pending-send", undefined);
           ctx.ui.setWidget("powerline-queue-preview", undefined);
           ctx.ui.setWidget("powerline-last-prompt", undefined);
           footerDataRef = null;
@@ -2638,6 +2810,17 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           ctx.ui.notify(`Current vibe model: ${getVibeModel()}`, "info");
           return;
         }
+        // "auto" follows the active session model
+        if (modelSpec.toLowerCase() === "auto") {
+          const persisted = setVibeModel("auto");
+          ctx.ui.notify(
+            persisted
+              ? "Vibe model set to: auto (follows active model)"
+              : "Vibe model set to: auto (not persisted; check settings.json)",
+            persisted ? "info" : "warning",
+          );
+          return;
+        }
         // Validate format (provider/modelId)
         if (!modelSpec.includes("/")) {
           ctx.ui.notify("Invalid model format. Use: provider/modelId (e.g., openai-codex/gpt-5.4-mini)", "error");
@@ -2730,13 +2913,11 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     const presetDef = getPreset(config.preset);
     const colors: ColorScheme = presetDef.colors ?? getDefaultColors();
 
-    // Build usage stats and get thinking level from session (cached; the full
-    // event list is only re-scanned when events are appended or the trailing
-    // event's stats-relevant fields change, e.g. in-place streaming updates)
-    const sessionEvents = sessionBranchCache.get(ctx.sessionManager);
-    const tokenStats = tokenStatsCache.get(sessionEvents);
+    // Bill the full ledger while keeping context and thinking on the active branch.
+    const tokenStats = tokenStatsCache.get(ctx.sessionManager);
     const { input, output, cacheRead, cacheWrite, cost, subagentCost } = tokenStats;
     const lastAssistant = tokenStats.lastAssistant;
+    const lastRequestCache = tokenStats.lastRequestCache;
     const thinkingLevelFromSession = tokenStats.thinkingLevelFromSession;
 
     // Calculate context percentage.
@@ -2766,11 +2947,11 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       : null;
     // Full mode retains counts for dirty branch coloring, even with hidden indicators.
     const gitStatus = showGit
-      ? getGitStatus(gitBranch, gitOptions?.polling, ctx.cwd)
+      ? getGitStatus(gitBranch, gitOptions?.polling, ctx.cwd, gitOptions?.statusTtlMs)
       : { branch: null, staged: 0, unstaged: 0, untracked: 0 };
     const extensionStatuses = footerDataRef?.getExtensionStatuses() ?? new Map();
     const customItemsById = new Map(config.customItems.map((item) => [item.id, item]));
-    const hiddenExtensionStatusKeys = collectHiddenExtensionStatusKeys(config.customItems);
+    const hiddenExtensionStatusKeys = collectHiddenExtensionStatusKeys(config.customItems, config.hiddenExtensionStatusKeys);
 
     // Check if using OAuth subscription
     const usingSubscription = ctx.model
@@ -2791,8 +2972,10 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       model: ctx.model,
       thinkingLevel,
       sessionId: ctx.sessionManager?.getSessionId?.(),
+      sessionName: ctx.sessionManager?.getSessionName?.(),
       cwd: ctx.cwd,
       usageStats: { input, output, cacheRead, cacheWrite, cost, subagentCost },
+      lastRequestCache,
       contextTokens,
       contextPercent,
       contextWindow,
@@ -2820,7 +3003,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
    * Get cached responsive layout or compute fresh one.
    * The segment context scans session state, so keep it stable across render bursts.
    */
-  function getResponsiveLayout(width: number, theme: Theme): { topContent: string; secondaryContent: string } {
+  function getResponsiveLayout(width: number, theme: Theme): ResponsiveLayout {
     const now = Date.now();
     const cacheTtl = isStreaming ? STREAMING_LAYOUT_CACHE_TTL_MS : LAYOUT_CACHE_TTL_MS;
 
@@ -2856,7 +3039,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       if (!isStaleExtensionContextError(error)) throw error;
       currentCtx = null;
       lastLayoutWidth = width;
-      lastLayoutResult = { topContent: "", secondaryContent: "" };
+      lastLayoutResult = { topContent: "", secondaryLines: [] };
       lastLayoutTimestamp = now;
       layoutDirty = false;
       forceNextLayoutRecompute = false;
@@ -2877,7 +3060,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
 
     const statuses = footerDataRef.getExtensionStatuses();
     if (!statuses || statuses.size === 0) return [];
-    const hiddenExtensionStatusKeys = collectHiddenExtensionStatusKeys(config.customItems);
+    const hiddenExtensionStatusKeys = collectHiddenExtensionStatusKeys(config.customItems, config.hiddenExtensionStatusKeys);
 
     const notifications: string[] = [];
     for (const value of getNotificationExtensionStatuses(statuses, hiddenExtensionStatusKeys)) {
@@ -2900,8 +3083,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   function renderPowerlineSecondaryLines(width: number, theme: Theme): string[] {
     if (!currentCtx) return [];
 
-    const layout = getResponsiveLayout(width, theme);
-    return layout.secondaryContent ? [layout.secondaryContent] : [];
+    return [...getResponsiveLayout(width, theme).secondaryLines];
   }
 
   function renderPowerlineQueuePreviewLines(width: number, theme: Theme): string[] {
@@ -2917,6 +3099,14 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     const text = `${prefix}${summary.leadingText.replace(/\s+/g, " ").trim()}`;
     const color = summary.leadingStatus === "blocked" || summary.leadingStatus === "failed" ? "warning" : "dim";
     return [` ${theme.fg(color, truncateToWidth(text, Math.max(1, width - 1), "…"))}`];
+  }
+
+  function renderPendingSendLines(width: number, theme: Theme): string[] {
+    if (!pendingSend) return [];
+    const seconds = Math.max(1, Math.ceil((pendingSend.deadline - Date.now()) / 1000));
+    const hint = theme.fg("accent", `sending in ${seconds}s · esc to edit · enter to send now`);
+    const preview = theme.fg("dim", pendingSend.text.replace(/\s+/g, " "));
+    return [truncateToWidth(` ${hint}  ${preview}`, width, "…")];
   }
 
   function renderBashTranscriptLines(width: number, theme: Theme): string[] {
@@ -2979,19 +3169,26 @@ export default function powerlineFooter(pi: ExtensionAPI) {
   function installPowerlineWidgets(ctx: any) {
     if (!editorPerf.options.widgets) return;
 
+    // Web frontends such as pi-web bind extensions in "rpc" mode, render widget
+    // factories themselves, and show every widget as a panel even when it renders
+    // nothing. Outside the TUI only the primary bar has content to show.
+    const terminalWidgets = ctx.mode === "tui";
+
     const measureWidget = (name: string, render: () => string[]): string[] => {
       return editorPerf.options.enabled ? editorPerf.measure(`widget.${name}`, render) : render();
     };
 
-    ctx.ui.setWidget("powerline-status", () => ({
-      dispose() {},
-      invalidate() {
-        requestStatusRender();
-      },
-      render(width: number): string[] {
-        return measureWidget("status", () => renderPowerlineStatusLines(width));
-      },
-    }), { placement: "aboveEditor" });
+    if (terminalWidgets) {
+      ctx.ui.setWidget("powerline-status", () => ({
+        dispose() {},
+        invalidate() {
+          requestStatusRender();
+        },
+        render(width: number): string[] {
+          return measureWidget("status", () => renderPowerlineStatusLines(width));
+        },
+      }), { placement: "aboveEditor" });
+    }
 
     ctx.ui.setWidget("powerline-top", (_tui: any, theme: Theme) => ({
       dispose() {},
@@ -3006,6 +3203,8 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       },
     }), { placement: config.placement === "below" ? "belowEditor" : "aboveEditor" });
 
+    if (!terminalWidgets) return;
+
     if (editorPerf.options.bashWidgets) {
       ctx.ui.setWidget("powerline-bash-transcript", (_tui: any, theme: Theme) => ({
         dispose() {},
@@ -3015,6 +3214,14 @@ export default function powerlineFooter(pi: ExtensionAPI) {
         },
       }), { placement: "belowEditor" });
     }
+
+    ctx.ui.setWidget("powerline-pending-send", (_tui: any, theme: Theme) => ({
+      dispose() {},
+      invalidate() {},
+      render(width: number): string[] {
+        return renderPendingSendLines(width, theme);
+      },
+    }), { placement: "belowEditor" });
 
     ctx.ui.setWidget("powerline-queue-preview", (_tui: any, theme: Theme) => ({
       dispose() {},
@@ -3070,6 +3277,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
     ctx.ui.setWidget("powerline-secondary", undefined);
     ctx.ui.setWidget("powerline-bash-transcript", undefined);
     ctx.ui.setWidget("powerline-status", undefined);
+    ctx.ui.setWidget("powerline-pending-send", undefined);
     ctx.ui.setWidget("powerline-queue-preview", undefined);
     ctx.ui.setWidget("powerline-last-prompt", undefined);
 
@@ -3080,6 +3288,7 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       const previousEditor = previousEditorFactory?.(tui, editorTheme, keybindings);
       const editor = new BashModeEditor(tui, editorTheme, keybindings, {
         keybindings,
+        embedWorkingStatus: config.workingIndicatorPlacement === "editor-border",
         isBashModeActive: () => bashModeActive,
         isShellRunning: () => shellSession?.state.running ?? false,
         onExitBashMode: () => {
@@ -3114,6 +3323,19 @@ export default function powerlineFooter(pi: ExtensionAPI) {
       });
 
       let installingPowerlineAutocompleteProvider = false;
+      // Pi assigns onSubmit after this factory returns and calls it from every submit path, so the delay wraps it here.
+      let piSubmit: ((text: string) => unknown) | undefined;
+      Object.defineProperty(editor, "onSubmit", {
+        configurable: true,
+        get: () => {
+          const submit = piSubmit;
+          return submit && ((text: string) => submitWithDelay(text, submit));
+        },
+        set: (handler: ((text: string) => unknown) | undefined) => {
+          piSubmit = handler;
+        },
+      });
+
       const originalSetAutocompleteProvider = editor.setAutocompleteProvider.bind(editor);
       editor.setAutocompleteProvider = (provider: AutocompleteProvider) => {
         if (installingPowerlineAutocompleteProvider) {
@@ -3166,6 +3388,11 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           return;
         }
 
+        if (pendingSend && !bashModeActive && keybindings.matches(data, "app.interrupt") && !editor.isShowingAutocomplete()) {
+          restorePendingSend();
+          return;
+        }
+
         const isSubmit = keybindings.matches(data, "tui.input.submit") && !keybindings.matches(data, "tui.input.newLine");
         const isFollowUpSubmit = keybindings.matches(data, "app.message.followUp");
         if (!powerlineCompacting && !bashModeActive && isSubmit && typeof ctx.compact === "function") {
@@ -3196,9 +3423,13 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           }
         }
 
-        if (powerlineCompacting && !bashModeActive && (isSubmit || isFollowUpSubmit)) {
+        // Native mode leaves mid-compaction submits to Pi, which queues them and sends them when compaction ends.
+        if (powerlineCompacting && config.queue.compactPromptMode === "queue" && !bashModeActive && (isSubmit || isFollowUpSubmit)) {
           const text = editor.getExpandedText().trim();
-          if (!text) return;
+          if (!text) {
+            sendPendingNow();
+            return;
+          }
           if (text.startsWith("/")) {
             originalHandleInput(data);
             return;
@@ -3209,7 +3440,9 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           return;
         }
 
-        if (isStashShortcutInput(data)) {
+        // Ctrl+S is handled only here, where the editor has focus: Pi's
+        // selectors use it to save defaults and toggle session sort.
+        if (isStashShortcutInput(data) || matchesCtrlSStashInput(data)) {
           stashOrRestoreEditorText(ctx);
           return;
         }
@@ -3316,7 +3549,11 @@ export default function powerlineFooter(pi: ExtensionAPI) {
           }
 
           const result: string[] = [];
-          result.push(" " + colorEditorBorder(editor, "─".repeat(width - 2)));
+          // Reuse the editor's own top border when Pi has embedded a status in
+          // it. The base render above ran at contentWidth, so an embedded line
+          // has to be re-rendered at the width this frame actually uses.
+          const embeddedTopBorder = editor.renderEmbeddedTopBorder(width - 2);
+          result.push(" " + (embeddedTopBorder ?? colorEditorBorder(editor, "─".repeat(width - 2))));
 
           for (let i = 1; i < bottomBorderIndex; i++) {
             const prefix = i === 1 ? promptPrefix : contPrefix;

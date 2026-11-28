@@ -1,9 +1,9 @@
 import { hostname as osHostname } from "node:os";
 import { basename } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import type { BuiltinStatusLineSegmentId, RenderedSegment, SegmentContext, SemanticColor, StatusLineSegment, StatusLineSegmentId } from "./types.ts";
+import type { BuiltinStatusLineSegmentId, RenderedSegment, RequestCacheUsage, SegmentContext, SemanticColor, StatusLineSegment, StatusLineSegmentId } from "./types.ts";
 import { normalizeCompactExtensionStatus, normalizeExtensionStatusValue } from "./powerline-config.ts";
-import { fg, rainbow, applyColor } from "./theme.ts";
+import { fg, applyColor } from "./theme.ts";
 import { getIcons, SEP_DOT, getThinkingText } from "./icons.ts";
 import { formatUsdCost } from "./currency-rates.ts";
 import { getGitRemoteHost } from "./git-status.ts";
@@ -53,7 +53,7 @@ const modelSegment: StatusLineSegment = {
     let modelName = ctx.model?.name || ctx.model?.id || "no-model";
     if (opts.display === "qualified" && ctx.model?.id) {
       const provider = ctx.model.provider || ctx.model.providerId || ctx.model.providerName;
-      modelName = provider && !ctx.model.id.includes("/") ? `${provider}/${ctx.model.id}` : ctx.model.id;
+      modelName = provider && !ctx.model.id.startsWith(`${provider}/`) ? `${provider}/${ctx.model.id}` : ctx.model.id;
     } else if (modelName.startsWith("Claude ")) {
       modelName = modelName.slice(7);
     }
@@ -217,8 +217,14 @@ const thinkingSegment: StatusLineSegment = {
     const label = levelText[level] || level;
     const content = `think:${label}`;
 
-    if (level === "high" || level === "xhigh" || level === "max") {
-      return { content: rainbow(content), visible: true };
+    if (level === "high") {
+      return { content: color(ctx, "thinkingHigh", content), visible: true };
+    }
+    if (level === "xhigh") {
+      return { content: color(ctx, "thinkingXhigh", content), visible: true };
+    }
+    if (level === "max") {
+      return { content: color(ctx, "thinkingMax", content), visible: true };
     }
 
     if (level === "minimal") {
@@ -426,7 +432,7 @@ const sessionSegment: StatusLineSegment = {
   render(ctx) {
     const icons = getIcons();
     const sessionId = ctx.sessionId;
-    const display = sessionId?.slice(0, 8) || "new";
+    const display = ctx.sessionName?.trim() ? ctx.sessionName : sessionId?.slice(0, 8) || "new";
 
     return { content: withIcon(icons.session, display), visible: true };
   },
@@ -441,17 +447,63 @@ const hostnameSegment: StatusLineSegment = {
   },
 };
 
+// Whole-percent hit rate over prompt tokens: cache reads / (uncached input + reads + writes).
+// Undefined when there are no prompt tokens.
+function hitRatePercent(tokens: RequestCacheUsage): number | undefined {
+  const prompt = tokens.input + tokens.cacheRead + tokens.cacheWrite;
+  return prompt > 0 ? Math.round((tokens.cacheRead / prompt) * 100) : undefined;
+}
+
+// Rate text for the segment, with "--" standing in for an unknown rate.
+function percentText(rate: number | undefined): string {
+  return rate === undefined ? "--" : `${rate}%`;
+}
+
+// Colors a hit rate by band: below 30% cacheHitError, below 70% cacheHitWarn, otherwise cacheHit.
+// Unknown rates use the tokens color so the placeholder reads as neutral.
+function colorHitRate(ctx: SegmentContext, rate: number | undefined, text: string): string {
+  if (rate === undefined) return color(ctx, "tokens", text);
+  if (rate < 30) return color(ctx, "cacheHitError", text);
+  if (rate < 70) return color(ctx, "cacheHitWarn", text);
+  return color(ctx, "cacheHit", text);
+}
+
+// "request" format: hit rate of the latest request, colored by band. Visible once any cache activity is recorded.
+function renderRequestCacheRead(ctx: SegmentContext): RenderedSegment {
+  const { cacheRead, cacheWrite } = ctx.usageStats;
+  if (!cacheRead && !cacheWrite) return { content: "", visible: false };
+
+  const icons = getIcons();
+  const rate = ctx.lastRequestCache ? hitRatePercent(ctx.lastRequestCache) : undefined;
+  const text = [icons.cache, percentText(rate)].filter(Boolean).join(" ");
+  return { content: colorHitRate(ctx, rate, text), visible: true };
+}
+
+// "session-request" format: whole-session hit rate, then the latest request's, each colored by its own band.
+function renderSessionRequestCacheRead(ctx: SegmentContext): RenderedSegment {
+  const { cacheRead, cacheWrite } = ctx.usageStats;
+  if (!cacheRead && !cacheWrite) return { content: "", visible: false };
+
+  const icons = getIcons();
+  const sessionRate = hitRatePercent(ctx.usageStats);
+  const requestRate = ctx.lastRequestCache ? hitRatePercent(ctx.lastRequestCache) : undefined;
+  const sessionText = colorHitRate(ctx, sessionRate, [icons.cache, percentText(sessionRate)].filter(Boolean).join(" "));
+  const requestText = colorHitRate(ctx, requestRate, `last ${percentText(requestRate)}`);
+  return { content: `${sessionText}${SEP_DOT}${requestText}`, visible: true };
+}
+
 const cacheReadSegment: StatusLineSegment = {
   id: "cache_read",
   render(ctx) {
+    const format = ctx.options.cache_read?.format ?? "tokens";
+    if (format === "request") return renderRequestCacheRead(ctx);
+    if (format === "session-request") return renderSessionRequestCacheRead(ctx);
+
     const icons = getIcons();
-    const { cacheRead, input } = ctx.usageStats;
+    const { cacheRead } = ctx.usageStats;
     if (!cacheRead) return { content: "", visible: false };
 
-    const format = ctx.options.cache_read?.format ?? "tokens";
-    const hitRate = input + cacheRead > 0
-      ? ((cacheRead / (input + cacheRead)) * 100).toFixed(0)
-      : "0";
+    const hitRate = hitRatePercent(ctx.usageStats) ?? 0;
 
     let content: string;
     if (format === "percent") {
@@ -498,8 +550,8 @@ const extensionStatusesSegment: StatusLineSegment = {
 
     if (parts.length === 0) return { content: "", visible: false };
 
-    // Statuses already have their own styling applied by the extensions
-    const content = parts.join(` ${SEP_DOT} `);
+    // Normalization strips trailing SGR resets; isolate each status's styling.
+    const content = parts.map((part) => `\x1b[0m${part}\x1b[0m`).join(SEP_DOT);
     return { content, visible: true };
   },
 };

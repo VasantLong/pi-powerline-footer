@@ -13,6 +13,8 @@ Customizes the default [pi](https://github.com/badlogic/pi-mono) editor with a p
 
 **Editor stash** — Press `Alt+S` to save your editor content and clear the editor, type a quick prompt, then press `Alt+S` again with an empty editor to restore the stash. Toggles between stash, pop, and update-existing-stash. A `stash` indicator appears in the powerline bar while text is stashed.
 
+**Delayed send** — Optionally hold each prompt for a few seconds before it is sent, so you can press `Esc` to pull it back into the editor without spending tokens. Off by default; see [Delayed send](#delayed-send).
+
 **Powerline Queue** — Messages typed during compaction are held by Powerline and delivered after successful compaction instead of disappearing into Pi's native queue. `/queue` provides a file-backed queue for aliases, retries, clears, and manual delivery. Active queued and blocked counts appear in the `queue` segment only when there is something to show.
 
 **Working Vibes** — AI-generated themed loading messages. Set `/vibe star trek` and your "Working..." becomes "Running diagnostics..." or "Engaging warp drive...". Supports any theme: pirate, zen, noir, cowboy, etc.
@@ -74,7 +76,7 @@ Set `powerline.queue.compactPromptMode` to `"native"` if you want `/compact <tex
 }
 ```
 
-The default mode is `"queue"`, which preserves the existing compact-and-queue behavior.
+In `"native"` mode, messages you send while a compaction is running also go to Pi's own queue, which sends them when compaction ends, including when it fails. The default mode is `"queue"`, which holds them in Powerline's post-compaction queue as before.
 
 - `/powerline placement below` — move the primary powerline row below the editor
 - `/powerline placement above` — restore the default placement
@@ -157,6 +159,12 @@ You can promote any extension status key into its own dedicated powerline item. 
 - `hideWhenMissing` (optional): hide item when no status is present (default `true`)
 - `excludeFromExtensionStatuses` (optional): omit this key from the aggregate `extension_statuses` segment (default `true`)
 
+To hide an extension's status without giving it its own item, list its key in `hiddenExtensionStatusKeys`:
+
+```json
+{ "powerline": { "hiddenExtensionStatusKeys": ["mcp", "pi-lens-lsp"] } }
+```
+
 If you still prefer the older string preset config shape, `"powerline": "default"` continues to work. String preset shorthand keeps `welcome` enabled and uses the default shortcut/cost/model display settings.
 
 ### Disabling segments
@@ -199,6 +207,30 @@ A present `left`, `right`, or `secondary` array replaces that preset group exact
 
 Responsive behavior is unchanged: these groups control ordering and overflow priority, not permanently pinned terminal rows. `right` means “later primary segments,” not right-edge alignment. On wide terminals secondary entries can fit in the top bar; on narrow terminals primary overflow moves into the secondary line. Some segments are hidden when they have no value, so `thinking` appears only when the active session/model reports a non-`off` thinking level. Unknown entries are ignored with a startup warning. The old fixed `custom` preset has been removed; combine any preset with `layout` instead.
 
+Set `powerline.padding` to an integer from `0` to `8` to control the outer spaces on each edge of every primary and secondary bar row (including wrapped rows). The default is `1`, preserving the existing layout; malformed or out-of-range values fall back to `1`. Use `0` for a flush-left bar:
+
+```json
+{
+  "powerline": {
+    "padding": 0
+  }
+}
+```
+
+Padding does not change segment-internal spacing, separators, or editor, transcript, and queue-preview spacing. String preset shorthand keeps the default padding of `1`.
+
+By default, segments that don't fit on the secondary line are dropped. Set `"secondaryOverflow": "wrap"` in `powerline` to continue them on extra lines below instead. A single segment wider than the terminal is still hidden. The default is `"drop"`.
+
+Pi's working, compaction, summarization, and retry indicators appear in the editor's top border by default. Set `"workingIndicatorPlacement": "above-powerline"` to show them on Pi's separate status row above the Powerline bar and editor instead. Working Vibes messages follow the same placement. The default is `"editor-border"`.
+
+```json
+{
+  "powerline": {
+    "workingIndicatorPlacement": "above-powerline"
+  }
+}
+```
+
 ### Demo settings
 
 For a compact current footer setup:
@@ -231,7 +263,7 @@ Segment display formats (opt-in; defaults match the historical rendering):
 | Segment option | Values | Default | Effect |
 |---|---|---|---|
 | `"context": { "format" }` | `"full"` / `"percent"` | `"full"` | `"percent"` shows a bare rounded `83%` (threshold-colored, no icon) instead of `12k/200k (6.2%)` |
-| `"cache_read": { "format" }` | `"tokens"` / `"percent"` / `"both"` | `"tokens"` | `"percent"` shows the cache hit rate `cacheRead / (input + cacheRead)` instead of the raw token count; `"both"` shows raw tokens plus the hit rate, e.g. `cache in: 12k (80%)` |
+| `"cache_read": { "format" }` | `"tokens"` / `"percent"` / `"both"` / `"request"` / `"session-request"` | `"tokens"` | Hit rates are `cacheRead / (input + cacheRead + cacheWrite)`. `"percent"` shows the whole-session hit rate instead of the raw token count; `"both"` shows raw tokens plus that rate, e.g. `cache in: 12k (80%)`; `"request"` shows the latest request's rate, colored by the `cacheHit*` semantic colors (below 30% error, below 70% warning, otherwise success), and shows `--` until a request completes after a compaction or model switch; `"session-request"` shows the session rate, then the latest request's after `·`, e.g. `cache 24% · last 16%`, each colored by its own band |
 
 ```json
 {
@@ -278,9 +310,41 @@ In `~/.pi/agent/settings.json` (or under `PI_CODING_AGENT_DIR` when that environ
 }
 ```
 
+## Delayed send
+
+Set `sendDelayMs` under `powerline` to hold prompts and steering messages for that many milliseconds before Pi receives them:
+
+```json
+{
+  "powerline": {
+    "sendDelayMs": 4000
+  }
+}
+```
+
+While a prompt is waiting, a countdown line appears under the editor. Press `Esc` to put the prompt back in the editor, or press `Enter` on an empty editor to send it right away. If you started typing a new draft during the countdown, `Esc` puts the held prompt above it. Slash commands, `!` shell commands, bash mode, and `Alt+Enter` follow-ups while the agent is working are not delayed. The default is `0`, which sends immediately.
+
+## Auto follow-up
+
+When the agent is working, `Enter` sends your message as steering and `Alt+Enter` queues it as a follow-up. Set `autoFollowUp` under `powerline` to let [TypeSafe's Jev](https://docs.typesafe.ai/introduction) make that call for plain `Enter`:
+
+```json
+{
+  "powerline": {
+    "autoFollowUp": true
+  }
+}
+```
+
+Pi also needs `TYPESAFE_API_KEY` in its environment. Each message you send while the agent is busy goes to Jev with the request the agent is working on and a snippet of its latest reply. Jev answers in about 100–400ms. Corrections and extra details for the current task ("Actually, preserve the public API") still steer. Separate requests ("What is the weather in Lisbon?") move to the follow-up queue and appear under `Follow-up:` in Pi's pending list.
+
+A message leaves the steer path only when Jev is confident it can wait. Unsure answers, timeouts, and API errors keep it as steering and show a warning. `Alt+Enter`, slash commands, and prompts sent while the agent is idle never call Jev. The default is `false`.
+
 ## Editor Stash
 
 Use `Alt+S` / `Option+S` as a quick stash toggle while drafting. It keeps one active stash and clears the editor when stashing. Powerline listens for unambiguous Alt/Meta-S escape encodings by default. If your old terminal setup only emits the printable German sharp-S character for Option+S and you still want that to trigger stash, set `"stashSharpSShortcut": true` under `powerline`.
+
+`Ctrl+S` also toggles the stash while the editor has focus. Inside Pi's selectors it keeps its usual meaning, such as saving a default or toggling session sort.
 
 | Editor | Stash | `Alt+S` result |
 |--------|-------|----------------|
@@ -372,6 +436,7 @@ Transform boring "Working..." messages into themed phrases that match your style
 /vibe off          → Disables (back to "Working...")
 /vibe model        → Shows current model
 /vibe model openai/gpt-4o-mini → Use a different model
+/vibe model auto   → Follow the session's active model
 /vibe mode         → Shows current mode (generate or file)
 /vibe mode file    → Switch to file-based mode (instant, no API calls)
 /vibe mode generate → Switch to on-demand generation (contextual)
@@ -387,7 +452,7 @@ In the agent settings file:
   "workingVibe": "star trek",                              // Theme phrase
   "powerline": { "workingVibes": { "color": "rainbow" } }, // Optional: Pi theme color, hex, or "rainbow"
   "workingVibeMode": "generate",                           // "generate" (on-demand) or "file" (pre-generated)
-  "workingVibeModel": "openai-codex/gpt-5.6-luna:low",     // Optional: model to use (default)
+  "workingVibeModel": "openai-codex/gpt-5.6-luna:low",     // Optional: model to use (default); "auto" follows the session's active model
   "workingVibeFallback": "Working",                        // Optional: fallback message
   "workingVibeRefreshInterval": 30,                        // Optional: seconds between refreshes (default 30)
   "workingVibePrompt": "Generate a {theme} loading message for: {task}",  // Optional: custom prompt template
@@ -443,6 +508,8 @@ The thinking segment shows live updates when you change thinking level:
 | xhigh | `think:xhigh` | rainbow |
 | max | `think:max` | rainbow |
 
+The rainbow is the default for `high`, `xhigh`, and `max`. Override it per level with `thinkingHigh`, `thinkingXhigh`, and `thinkingMax` in `theme.json`; see [Theming](#theming).
+
 ## Path Display
 
 The path segment supports three modes:
@@ -468,6 +535,16 @@ By default the git segment polls both branch and dirty state. If background `git
 ```
 
 Use `"off"` to disable extension-owned git polling entirely and only show the branch reported by Pi when available.
+
+Set `git.statusTtlMs` to refresh the dirty counts less often. The default is `1000` (milliseconds). Edits, writes, and bash commands made by the agent still refresh the counts right away; changes made outside Pi show up after at most the interval. This helps in large repositories, where each `git status` call is slow.
+
+```json
+{
+  "powerline": {
+    "git": { "statusTtlMs": 10000 }
+  }
+}
+```
 
 ## Git host icon
 
@@ -508,9 +585,15 @@ Colors are configurable via pi's theme system. Each preset defines its own color
 | `thinkingMinimal` | `thinkingMinimal` | Thinking level (`minimal`) |
 | `thinkingLow` | `thinkingLow` | Thinking level (`low`) |
 | `thinkingMedium` | `thinkingMedium` | Thinking level (`medium`) |
+| `thinkingHigh` | `rainbow` | Thinking level (`high`) |
+| `thinkingXhigh` | `rainbow` | Thinking level (`xhigh`) |
+| `thinkingMax` | `rainbow` | Thinking level (`max`) |
 | `context` | `dim` | Context usage |
 | `contextWarn` | `warning` | Context usage >70% |
 | `contextError` | `error` | Context usage >90% |
+| `cacheHit` | `success` | Cache hit rate ≥70% (`request` and `session-request` formats) |
+| `cacheHitWarn` | `warning` | Cache hit rate 30–69% |
+| `cacheHitError` | `error` | Cache hit rate <30% |
 | `cost` | `text` | Cost display |
 | `tokens` | `muted` | Token counts |
 
@@ -540,6 +623,7 @@ Create `extensions/powerline-footer/theme.json` in the agent dir (`~/.pi/agent` 
 Colors can be:
 - **Theme color names**: `accent`, `muted`, `dim`, `text`, `success`, `warning`, `error`, `border`, `borderAccent`, `borderMuted`
 - **Hex colors**: `#ff5500`, `#d787af`
+- **`rainbow`**: the multi-color gradient used for the `high`, `xhigh`, and `max` thinking levels by default
 
 Icons can be any string, including `""` when you want to suppress a specific glyph entirely.
 

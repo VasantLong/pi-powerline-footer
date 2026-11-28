@@ -11,6 +11,7 @@ import childProcess from "node:child_process";
 import type { ReadonlyFooterDataProvider } from "@earendil-works/pi-coding-agent";
 import { waitForGitUpdates } from "../git-status.ts";
 import { NERD_ICONS } from "../icons.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 const source = readFileSync(new URL("../index.ts", import.meta.url), "utf-8");
 
@@ -57,6 +58,7 @@ type CustomFactory = (
 interface FakeCtx {
   cwd: string;
   sessionManager?: { getCwd(): string; getSessionId(): string };
+  mode: "tui" | "rpc";
   hasUI: boolean;
   model: { name: string; provider: string };
   modelRegistry: Record<string, never>;
@@ -125,7 +127,7 @@ function createFakePi() {
 
 let fakeSessionSequence = 0;
 
-function createCtx(options: { cwd: string; sessionId?: string; text?: string; customInputs?: string[][]; footerData?: ReadonlyFooterDataProvider; theme?: FakeTheme } = { cwd: process.cwd() }) {
+function createCtx(options: { cwd: string; mode?: "tui" | "rpc"; sessionId?: string; text?: string; customInputs?: string[][]; footerData?: ReadonlyFooterDataProvider; theme?: FakeTheme } = { cwd: process.cwd() }) {
   let text = options.text ?? "";
   const sessionId = options.sessionId ?? `fake-session-${++fakeSessionSequence}`;
   let terminalInput: ((data: string) => unknown) | null = null;
@@ -144,6 +146,7 @@ function createCtx(options: { cwd: string; sessionId?: string; text?: string; cu
       getCwd: () => options.cwd,
       getSessionId: () => sessionId,
     },
+    mode: options.mode ?? "tui",
     hasUI: true,
     model: { name: "test", provider: "test" },
     modelRegistry: {},
@@ -265,6 +268,131 @@ test("responsive secondary content is owned exclusively by the footer", async ()
     assert.ok(runtime.footer, "re-enable reinstalls the custom footer");
     assert.equal(runtime.widgets.has("powerline-secondary"), false);
     assert.match(runtime.footer!.render(16).join("\n"), /review.*ready/);
+  } finally {
+    await fake.handlers.get("session_shutdown")?.({}, runtime.ctx);
+    restoreEnv();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+async function renderSecondaryOverflowFooter(secondaryOverflow: string | undefined, width: number): Promise<string[]> {
+  const root = mkdtempSync(join(tmpdir(), "powerline-secondary-overflow-"));
+  const statuses = new Map([["alpha", "alpha-one"], ["wide", "this-status-is-far-too-wide"], ["bravo", "bravo-two"], ["charlie", "charlie-3"]]);
+  writeFileSync(join(root, "settings.json"), JSON.stringify({
+    powerline: {
+      welcome: false,
+      ...(secondaryOverflow === undefined ? {} : { secondaryOverflow }),
+      layout: { left: ["model"], right: [], secondary: [...statuses.keys()].map((id) => `custom:${id}`) },
+      customItems: [...statuses.keys()].map((id) => ({ id, position: "secondary" })),
+    },
+  }));
+  const footerData: ReadonlyFooterDataProvider = {
+    getGitBranch: () => null,
+    getExtensionStatuses: () => statuses,
+    getAvailableProviderCount: () => 0,
+    onBranchChange: () => () => {},
+  };
+  const { extension, restoreEnv } = await loadPowerline(root);
+  const fake = createFakePi();
+  const runtime = createCtx({ cwd: root, footerData });
+
+  try {
+    extension(fake.pi);
+    await fake.handlers.get("session_start")?.({ reason: "resume" }, runtime.ctx);
+    return runtime.footer!.render(width);
+  } finally {
+    await fake.handlers.get("session_shutdown")?.({}, runtime.ctx);
+    restoreEnv();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("secondary overflow drops the row tail by default and wraps it onto extra rows when opted in", async () => {
+  const visibleRows = (rows: string[]) => rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, "").trim());
+
+  assert.deepEqual(visibleRows(await renderSecondaryOverflowFooter(undefined, 16)), ["alpha-one"]);
+  assert.deepEqual(visibleRows(await renderSecondaryOverflowFooter("drop", 16)), ["alpha-one"]);
+  assert.deepEqual(
+    visibleRows(await renderSecondaryOverflowFooter("wrap", 16)),
+    ["alpha-one", "bravo-two", "charlie-3"],
+    "wrap keeps order, continues on new rows, and skips a segment too wide for any row",
+  );
+  assert.deepEqual(await renderSecondaryOverflowFooter("wrap", 200), [], "no overflow renders no footer rows");
+});
+
+test("outer padding applies to responsive primary and wrapped rows with ANSI and Unicode widths", async () => {
+  const render = async (padding: number | undefined) => {
+    const root = mkdtempSync(join(tmpdir(), "powerline-padding-"));
+    const statuses = new Map([["a", "\x1b[31m界é\x1b[0m"], ["b", "bbb"], ["c", "ccc"]]);
+    writeFileSync(join(root, "settings.json"), JSON.stringify({
+      powerline: {
+        welcome: false, padding, secondaryOverflow: "wrap", separator: "pipe",
+        layout: { left: ["custom:a"], right: ["custom:b"], secondary: ["custom:c"] },
+        customItems: [...statuses.keys()].map((id) => ({ id, selfColorize: true })),
+      },
+    }));
+    const footerData: ReadonlyFooterDataProvider = {
+      getGitBranch: () => null,
+      getExtensionStatuses: () => statuses,
+      getAvailableProviderCount: () => 0,
+      onBranchChange: () => () => {},
+    };
+    const { extension, restoreEnv } = await loadPowerline(root);
+    const fake = createFakePi();
+    const runtime = createCtx({ cwd: root, footerData });
+    try {
+      extension(fake.pi);
+      await fake.handlers.get("session_start")?.({ reason: "resume" }, runtime.ctx);
+      return Array.from({ length: 41 }, (_, width) => ({
+        primary: runtime.widgets.get("powerline-top")!.render(width),
+        secondary: runtime.footer!.render(width),
+      }));
+    } finally {
+      await fake.handlers.get("session_shutdown")?.({}, runtime.ctx);
+      restoreEnv();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const plain = (rows: string[]) => rows.map((row) => row.replace(/\x1b\[[0-9;]*m/g, ""));
+  const defaults = await render(undefined);
+  assert.deepEqual(await render(1), defaults, "explicit one preserves default bytes and layout");
+  assert.deepEqual(plain(defaults[40]!.primary), [" 界é | bbb | ccc "]);
+  for (const padding of [0, 2, 8]) {
+    const layouts = await render(padding);
+    for (const [width, layout] of layouts.entries()) {
+      for (const row of [...layout.primary, ...layout.secondary]) {
+        assert.ok(visibleWidth(row) <= width, `padding ${padding}, width ${width}`);
+        const text = plain([row])[0]!;
+        assert.equal(text.length - text.trimStart().length, padding);
+        assert.equal(text.length - text.trimEnd().length, padding);
+      }
+    }
+    const exact = layouts[3 + 2 * padding]!;
+    assert.deepEqual(plain(exact.primary), [" ".repeat(padding) + "界é" + " ".repeat(padding)]);
+    assert.deepEqual(plain(exact.secondary), ["bbb", "ccc"].map((s) => " ".repeat(padding) + s + " ".repeat(padding)));
+    assert.deepEqual(layouts[2 + 2 * padding], { primary: [], secondary: [] });
+    if (padding === 0) {
+      assert.deepEqual(plain(layouts[9]!.primary), ["界é | bbb"], "zero padding recovers both edge cells");
+      assert.deepEqual(plain(defaults[9]!.primary), [" 界é "]);
+    }
+  }
+});
+
+test("web frontends outside the TUI receive only the primary bar widget", async () => {
+  const root = mkdtempSync(join(tmpdir(), "powerline-rpc-widgets-"));
+  writeFileSync(join(root, "settings.json"), JSON.stringify({
+    powerline: { welcome: false, layout: { left: ["model"], right: [], secondary: [] } },
+  }));
+  const { extension, restoreEnv } = await loadPowerline(root);
+  const fake = createFakePi();
+  const runtime = createCtx({ cwd: root, mode: "rpc" });
+
+  try {
+    extension(fake.pi);
+    await fake.handlers.get("session_start")?.({ reason: "resume" }, runtime.ctx);
+
+    assert.deepEqual([...runtime.widgets.keys()], ["powerline-top"]);
+    assert.match(runtime.widgets.get("powerline-top")!.render(120).join("\n"), /test/);
   } finally {
     await fake.handlers.get("session_shutdown")?.({}, runtime.ctx);
     restoreEnv();
@@ -461,6 +589,42 @@ test("stash shortcut stays in terminal/editor fallback routing", () => {
   assert.match(source, /matchesConfiguredShortcut\(data, resolvedShortcuts\.stashHistory\)/);
   assert.doesNotMatch(source, /data === "\\x1b\\b"/);
   assert.doesNotMatch(source, /data === "\\x1b\\x7f"/);
+});
+
+test("Ctrl+S toggles the stash only from the focused editor", async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), "powerline-stash-ctrl-s-"));
+  writeAgentSettings(agentDir);
+  const { extension, restoreEnv } = await loadPowerline(agentDir);
+  const { KeybindingsManager } = await import(new URL("../node_modules/@earendil-works/pi-coding-agent/dist/core/keybindings.js", import.meta.url).href);
+  const fake = createFakePi();
+  const runtime = createCtx({ cwd: agentDir, text: "draft" });
+  let editor: { handleInput(data: string): void } | undefined;
+  Object.assign(runtime.ctx.ui, {
+    setEditorComponent(factory?: (tui: object, theme: object, keys: object) => { handleInput(data: string): void }) {
+      if (factory) editor = factory({ requestRender() {}, terminal: { columns: 80, rows: 24 } }, {}, KeybindingsManager.create());
+    },
+  });
+
+  try {
+    extension(fake.pi);
+    await fake.handlers.get("session_start")?.({ reason: "resume" }, runtime.ctx);
+
+    // The global terminal hook must leave Ctrl+S to whatever has focus, such as Pi's selectors.
+    assert.equal(runtime.sendTerminalInput("\x13"), undefined);
+    assert.equal(runtime.text, "draft");
+
+    editor!.handleInput("\x13");
+    assert.equal(runtime.text, "");
+    assert.deepEqual(runtime.statuses.at(-1), ["stash", "stash"]);
+
+    editor!.handleInput("\x13");
+    assert.equal(runtime.text, "draft");
+    assert.deepEqual(runtime.statuses.at(-1), ["stash", undefined]);
+  } finally {
+    await fake.handlers.get("session_shutdown")?.({ reason: "quit" }, runtime.ctx);
+    restoreEnv();
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  }
 });
 
 test("agent_end leaves an active stash untouched until explicit restore", async () => {
